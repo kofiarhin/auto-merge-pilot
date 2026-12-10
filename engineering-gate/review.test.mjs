@@ -1,0 +1,14 @@
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {inspect,decide} from "./review.mjs";
+test("clean",()=>assert.deepEqual(inspect({"src/x.ts":"export const x=1;"}),[]));
+test("synthetic secret",()=>{const f=inspect({"src/x.ts":"const password = 'synthetic-example-only';"});assert.ok(f.some(x=>x.rule==="possible-secret"));assert.ok(!JSON.stringify(f).includes("synthetic-example-only"))});
+test("duplication",()=>{const body="{ const a = Number(value); const b = Math.abs(a); const c = Math.round(b); return String(c); }";const f=inspect(Object.fromEntries([1,2,3].map(i=>["src/f"+i+".ts","function f(value:number)"+body])));assert.ok(f.some(x=>x.rule==="duplication-review"))});
+test("boundary and assertion",()=>{const f=inspect({"src/components/X.tsx":"import api from '../api/client'; const x = 1 as unknown;"});assert.ok(f.some(x=>x.rule==="ui-boundary-review"));assert.ok(f.some(x=>x.rule==="assertion-review"))});
+test("large component",()=>assert.ok(inspect({"src/X.tsx":"function View(){\n"+"// line\n".repeat(298)+"return null;\n}"}).some(x=>x.rule==="component-size-review")));
+const required=["Verify synthetic fixture","Sandbox lint","Sandbox coverage","Sandbox Docker build and smoke","Verify engineering rules","Verify advisory review"];
+const trusted={repository:"kofiarhin/auto-merge-pilot",pr:99,head:"a".repeat(40),base:"b".repeat(40),policyRevision:"c".repeat(40)};
+const good=()=>({...trusted,paths:["fixture.txt"],risk:2,checks:required.map(name=>({...trusted,name,appId:15368,conclusion:"success"})),protection:{...trusted,active:true,noBypass:true,strict:true,required},review:{...trusted,independent:true,complete:true,resolved:true,findings:[]}});
+test("complete synthetic evidence eligible",()=>assert.equal(decide(good(),trusted).decision,"eligible"));
+for(const name of required)test("reject failed "+name,()=>{const x=good();x.checks.find(c=>c.name===name).conclusion="failure";assert.equal(decide(x,trusted).decision,"hold")});
+for(const [name,mutate] of [["missing",x=>x.checks.pop()],["stale",x=>x.checks[0].base="d".repeat(40)],["wrong app",x=>x.checks[0].appId=1],["protected",x=>x.paths.push(".github/workflows/ci.yml")],["risk",x=>x.risk=9],["unknown",x=>delete x.risk],["review",x=>x.review.independent=false],["finding",x=>x.review.findings.push("unresolved")],["bypass",x=>x.protection.noBypass=false]])test("reject "+name,()=>{const x=good();mutate(x);assert.equal(decide(x,trusted).decision,"hold")});
