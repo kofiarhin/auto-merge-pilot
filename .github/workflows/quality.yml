@@ -1,0 +1,46 @@
+name: Sandbox quality
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  lint:
+    name: Sandbox lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -m pip install ruff==0.11.13
+      - run: python3 -m ruff check sample.py tests
+  coverage:
+    name: Sandbox coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -m pip install coverage==7.8.2
+      - run: python3 -m coverage run --branch --source=sample -m unittest discover -s tests
+      - run: python3 -m coverage json
+      - run: |
+          python3 - <<'PY'
+          import json
+          t=json.load(open('coverage.json'))['totals']
+          for total,hit,minimum in [('num_statements','covered_lines',95),('num_branches','covered_branches',90)]:
+              value=100*t[hit]/t[total] if t[total] else 0
+              print(total,value)
+              assert value>=minimum
+          PY
+  docker:
+    name: Sandbox Docker build and smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          trap 'docker image rm sandbox-quality:ci || true' EXIT
+          docker build -t sandbox-quality:ci .
+          docker run --rm --network none --read-only --cap-drop ALL sandbox-quality:ci

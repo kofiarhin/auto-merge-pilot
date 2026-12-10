@@ -1,0 +1,23 @@
+name: Engineering gate prototype
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  engineering:
+    name: Verify engineering rules
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: engineering-gate
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm test
+      - run: node --test recovery.test.mjs
+      - run: python3 -m pip install ruff==0.11.13
+      - run: python3 repair-demo.py
