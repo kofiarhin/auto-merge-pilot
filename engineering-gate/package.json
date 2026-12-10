@@ -1,0 +1,1 @@
+{"name":"synthetic-gate","private":true,"type":"module","scripts":{"test":"node --test gate.test.mjs"},"devDependencies":{"eslint":"9.39.1","@eslint/js":"9.39.1","typescript":"5.9.3","typescript-eslint":"8.48.1","eslint-plugin-react-hooks":"5.2.0","eslint-plugin-jsx-a11y":"6.10.2"}}
