@@ -14,6 +14,10 @@ on:
         description: Approved exact main SHA
         required: true
         type: string
+      attestation:
+        description: Fresh owner-verified ruleset evidence bound to PR and revisions
+        required: true
+        type: string
 permissions: {}
 concurrency:
   group: trusted-sandbox-merge
@@ -38,6 +42,7 @@ jobs:
           PILOT_PR: ${{ inputs.pr }}
           PILOT_HEAD: ${{ inputs.head }}
           PILOT_BASE: ${{ inputs.base }}
+          PILOT_ATTESTATION: ${{ inputs.attestation }}
   merge:
     needs: review
     if: github.ref == 'refs/heads/main'
@@ -58,3 +63,4 @@ jobs:
           PILOT_PR: ${{ inputs.pr }}
           PILOT_HEAD: ${{ inputs.head }}
           PILOT_BASE: ${{ inputs.base }}
+          PILOT_ATTESTATION: ${{ inputs.attestation }}

@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+from datetime import datetime, timezone
 
 R = "kofiarhin/auto-merge-pilot"
 NAMES = {"Verify synthetic fixture", "Sandbox lint", "Sandbox coverage",
@@ -18,6 +19,14 @@ assert all(re.fullmatch(r"[0-9a-f]{40}", x) for x in [HEAD, BASE])
 assert os.environ["GITHUB_REPOSITORY"] == R
 assert os.environ["GITHUB_REF"] == "refs/heads/main"
 assert os.environ["GITHUB_SHA"] == BASE
+assert os.environ["GITHUB_ACTOR"] == "kofiarhin"
+assert os.environ["GITHUB_TRIGGERING_ACTOR"] == "kofiarhin"
+attestation = json.loads(os.environ["PILOT_ATTESTATION"])
+assert attestation["repository"] == R and attestation["pr"] == PR
+assert attestation["head"] == HEAD and attestation["base"] == BASE
+assert attestation["ruleset"] == 29167956 and attestation["bypass_actors"] == []
+observed = datetime.fromisoformat(attestation["observed_at"].replace("Z", "+00:00"))
+assert 0 <= (datetime.now(timezone.utc) - observed).total_seconds() <= 600
 
 def api(path):
     return json.loads(subprocess.check_output(["gh", "api", path], text=True))
@@ -47,7 +56,10 @@ def review():
     assert {(x["context"], x["integration_id"]) for x in checks[0]["required_status_checks"]} == {(n, 15368) for n in NAMES}
     # Repository ruleset must match the effective rule; read endpoint is available publicly.
     rule = api(prefix + "/rulesets/29167956")
-    assert rule["enforcement"] == "active" and rule["bypass_actors"] == []
+    assert rule["enforcement"] == "active"
+    assert rule["updated_at"] == attestation["ruleset_updated_at"]
+    if "bypass_actors" in rule:
+        assert rule["bypass_actors"] == []
     rows = api(prefix + "/commits/" + HEAD + "/check-runs?per_page=100&filter=latest")
     assert rows["total_count"] == len(rows["check_runs"]) == len(NAMES)
     assert {c["name"] for c in rows["check_runs"]} == NAMES
