@@ -1,0 +1,165 @@
+"""Synthetic fail-closed checks for the stack verifier; no network or writes."""
+import copy
+import unittest
+from datetime import datetime, timezone
+
+from trusted_stack import validate_stack, NAMES, REPO
+
+BASE, LOWER, UPPER = "a" * 40, "b" * 40, "c" * 40
+NOW = datetime(2026, 12, 30, 23, 0, tzinfo=timezone.utc)
+RULE_UPDATED = "2026-12-10T05:48:22.711+00:00"
+PREFIX = "repos/" + REPO
+HEADS = [LOWER, UPPER]
+BRANCHES = ["compass-stack-pilot/base", "compass-stack-pilot/followup"]
+
+
+def fixture():
+    approval = {"repository": REPO, "stack": 11, "base": BASE,
+                "layers": [{"pr": n, "head": h} for n, h in zip([9, 10], HEADS)],
+                "ruleset": 29167956, "bypass_actors": [],
+                "ruleset_updated_at": RULE_UPDATED,
+                "observed_at": NOW.isoformat()}
+    checks_rule = {"type": "required_status_checks", "parameters": {
+        "strict_required_status_checks_policy": True, "required_status_checks": [
+            {"context": n, "integration_id": 15368} for n in NAMES]}}
+    pr_rule = {"type": "pull_request", "parameters": {
+        "allowed_merge_methods": ["squash"], "required_review_thread_resolution": True}}
+    rules = [{"type": "deletion"}, {"type": "non_fast_forward"}, pr_rule, checks_rule]
+    data = {PREFIX: {"visibility": "public"},
+            PREFIX + "/git/ref/heads/main": {"object": {"sha": BASE}},
+            PREFIX + "/rules/branches/main": rules,
+            PREFIX + "/rulesets/29167956": {
+                "enforcement": "active", "updated_at": RULE_UPDATED, "bypass_actors": [],
+                "rules": rules},
+            PREFIX + "/stacks/11": {"number": 11, "open": True, "base": {"ref": "main"},
+                                   "pull_requests": []}}
+    for i, (number, head) in enumerate(zip([9, 10], HEADS)):
+        parent = BASE if i == 0 else LOWER
+        parent_ref = "main" if i == 0 else BRANCHES[0]
+        p = {"number": number, "state": "open", "draft": False, "merged": False,
+             "merged_at": None, "mergeable": True, "mergeable_state": "clean",
+             "changed_files": 1, "commits": 1,
+             "head": {"sha": head, "ref": BRANCHES[i], "repo": {"full_name": REPO}},
+             "base": {"sha": parent, "ref": parent_ref, "repo": {"full_name": REPO}}}
+        data[PREFIX + "/stacks/11"]["pull_requests"].append(copy.deepcopy(p))
+        key = PREFIX + "/pulls/" + str(number)
+        data[key] = p
+        filename = f"compass-stack-pilot-layer{i+1}.txt"
+        data[key + "/files?per_page=100"] = [
+            {"filename": filename, "status": "added", "additions": 1, "deletions": 0}]
+        import base64
+        data[PREFIX + f"/contents/{filename}?ref={head}"] = {
+            "type": "file", "encoding": "base64",
+            "content": base64.b64encode(f"Local synthetic stack pilot, layer {i+1}\n".encode()).decode()}
+        data[PREFIX + f"/compare/{parent}...{head}"] = {
+            "merge_base_commit": {"sha": parent}, "ahead_by": 1, "behind_by": 0}
+        rows = []
+        for k, name in enumerate(sorted(NAMES)):
+            run_id = 100 + i * 20 + k
+            job_id = 200 + i * 20 + k
+            url = f"https://github.com/{REPO}/actions/runs/{run_id}/job/{job_id}"
+            rows.append({"name": name, "app": {"id": 15368}, "head_sha": head,
+                         "status": "completed", "conclusion": "success", "details_url": url})
+            data[PREFIX + f"/actions/runs/{run_id}"] = {
+                "id": run_id, "event": "pull_request", "head_sha": head, "conclusion": "success"}
+            data[PREFIX + f"/actions/jobs/{job_id}"] = {
+                "run_id": run_id, "name": name, "conclusion": "success"}
+        # A second successful instance of every check is valid, not an extra permission.
+        if i == 1:
+            rows += copy.deepcopy(rows)
+        data[PREFIX + f"/commits/{head}/check-runs?per_page=100&filter=latest"] = {
+            "total_count": len(rows), "check_runs": rows}
+    return data, approval
+
+
+class StackGateTests(unittest.TestCase):
+    def validate(self, change=lambda d, a: None):
+        data, approval = fixture()
+        change(data, approval)
+        return validate_stack(lambda p: data[p], approval, BASE, NOW)
+
+    def test_valid_exact_stack(self):
+        self.assertEqual(self.validate(), [(9, LOWER), (10, UPPER)])
+
+    def test_reject_invalid(self):
+        changes = {
+            "drifted main": lambda d,a: d[PREFIX+"/git/ref/heads/main"]["object"].update(sha="d"*40),
+            "wrong head": lambda d,a: d[PREFIX+"/pulls/10"]["head"].update(sha="d"*40),
+            "wrong base": lambda d,a: d[PREFIX+"/pulls/10"]["base"].update(sha=BASE),
+            "draft": lambda d,a: d[PREFIX+"/pulls/9"].update(draft=True),
+            "not mergeable": lambda d,a: d[PREFIX+"/pulls/9"].update(mergeable=False),
+            "unexpected file": lambda d,a: d[PREFIX+"/pulls/9/files?per_page=100"][0].update(filename="README.md"),
+            "changed scope": lambda d,a: d[PREFIX+"/pulls/9"].update(changed_files=2),
+            "wrong content": lambda d,a: d[PREFIX+f"/contents/compass-stack-pilot-layer1.txt?ref={LOWER}"].update(content="YQ=="),
+            "bad membership": lambda d,a: d[PREFIX+"/stacks/11"]["pull_requests"].reverse(),
+            "extra layer": lambda d,a: d[PREFIX+"/stacks/11"]["pull_requests"].append({"number":12}),
+            "failed CI duplicate": lambda d,a: d[PREFIX+f"/commits/{UPPER}/check-runs?per_page=100&filter=latest"]["check_runs"][-1].update(conclusion="failure"),
+            "untrusted app": lambda d,a: d[PREFIX+f"/commits/{LOWER}/check-runs?per_page=100&filter=latest"]["check_runs"][0]["app"].update(id=999),
+            "missing CI": lambda d,a: d[PREFIX+f"/commits/{LOWER}/check-runs?per_page=100&filter=latest"].update(check_runs=[],total_count=0),
+            "bypass": lambda d,a: d[PREFIX+"/rulesets/29167956"].update(bypass_actors=[{"actor_id":1}]),
+            "stale attestation": lambda d,a: a.update(observed_at="2026-12-30T22:00:00+00:00"),
+            "wrong PR identity": lambda d,a: a["layers"][0].update(pr=89),
+            "fork": lambda d,a: d[PREFIX+"/pulls/10"]["head"]["repo"].update(full_name="other/fork"),
+        }
+        for name, change in changes.items():
+            with self.subTest(name=name), self.assertRaises((ValueError, KeyError)):
+                self.validate(change)
+
+
+class AsyncMergeTests(unittest.TestCase):
+    def test_wrong_pending_scope_never_polls(self):
+        from unittest.mock import patch
+        from trusted_stack import merge_stack
+        import json
+        bad = {"status": "pending", "details": {
+            "uuid": "630b9d5e-3f2a-4f7e-8b0c-2d5f9a8c1e42",
+            "expected_head_sha": "d"*40, "merge_method": "squash",
+            "merge_action": "direct_merge", "bypass_rules": False}}
+        with patch("trusted_stack.subprocess.check_output", return_value=json.dumps(bad)) as submit, \
+             patch("trusted_stack.api", return_value={"status": "failed"}) as read, \
+             patch("trusted_stack.time.sleep"):
+            with self.assertRaises(ValueError):
+                merge_stack([(9, LOWER), (10, UPPER)], BASE)
+            submit.assert_called_once()
+            read.assert_not_called()
+
+    def test_success_is_one_native_request_and_exact_history(self):
+        from unittest.mock import patch
+        from trusted_stack import merge_stack
+        import json
+        m1, m2, tree = "d"*40, "e"*40, "f"*40
+        pending = {"status":"pending", "details": {
+            "uuid":"630b9d5e-3f2a-4f7e-8b0c-2d5f9a8c1e42",
+            "expected_head_sha": UPPER, "merge_method":"squash",
+            "merge_action":"direct_merge", "bypass_rules":False}}
+        replies = [
+            {"status":"merged"},
+            {"merged":True, "merged_by":{"login":"github-actions[bot]"}, "merge_commit_sha":m1},
+            {"parents":[{"sha":BASE}]},
+            {"merged":True, "merged_by":{"login":"github-actions[bot]"}, "merge_commit_sha":m2},
+            {"parents":[{"sha":m1}]},
+            {"tree":{"sha":tree}}, {"tree":{"sha":tree}}, {"object":{"sha":m2}},
+        ]
+        with patch("trusted_stack.subprocess.check_output", return_value=json.dumps(pending)) as submit, \
+             patch("trusted_stack.api", side_effect=replies), patch("trusted_stack.time.sleep"):
+            merge_stack([(9, LOWER), (10, UPPER)], BASE)
+            submit.assert_called_once()
+            args = submit.call_args.args[0]
+            self.assertIn("repos/"+REPO+"/pulls/10/merge-async", args)
+            self.assertIn("sha="+UPPER, args)
+            self.assertIn("merge_method=squash", args)
+
+    def test_failed_request_is_not_retried(self):
+        from unittest.mock import patch
+        from trusted_stack import merge_stack
+        import json
+        with patch("trusted_stack.subprocess.check_output", return_value=json.dumps({"status":"failed"})) as submit, \
+             patch("trusted_stack.api") as read:
+            with self.assertRaises(ValueError):
+                merge_stack([(9, LOWER), (10, UPPER)], BASE)
+            submit.assert_called_once()
+            read.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
