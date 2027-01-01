@@ -14,7 +14,14 @@ PREFIX = "repos/" + REPO
 NAMES = {"Verify synthetic fixture", "Sandbox lint", "Sandbox coverage",
          "Sandbox Docker build and smoke", "Verify engineering rules",
          "Verify advisory review"}
-BRANCHES = ["compass-stack-pilot/base", "compass-stack-pilot/followup"]
+REPO_ID = 1490846727
+# One-shot fixture for the second pilot run, pinned to the numbers GitHub assigned at
+# publication. Unset or different numbers refuse every dispatch.
+STACK = 18
+PRS = [16, 17]
+BRANCHES = ["stack-pilot-run2/base", "stack-pilot-run2/followup"]
+MARKER_FILE = "stack-pilot-run2-layer{}.txt"
+MARKER_TEXT = "Local synthetic stack pilot run 2, layer {}\n"
 SHA = re.compile(r"[0-9a-f]{40}")
 API_VERSION = "2026-03-10"
 # 2026-03-10 omits merge_commit_sha from pull requests; used only to read merge results.
@@ -80,13 +87,13 @@ def verify_layer(api, number, head, parent, index):
             and p["head"]["repo"]["full_name"] == p["base"]["repo"]["full_name"] == REPO,
             "PR lineage drift or foreign repo")
     require(p["changed_files"] == p["commits"] == 1, "unexpected layer scope")
-    name = f"compass-stack-pilot-layer{index+1}.txt"
+    name = MARKER_FILE.format(index + 1)
     files = api(path + "/files?per_page=100")
     require(len(files) == 1 and files[0]["filename"] == name and files[0]["status"] == "added"
             and files[0]["additions"] == 1 and files[0]["deletions"] == 0, "unexpected file change")
     blob = api(PREFIX + f"/contents/{name}?ref={head}")
     require(blob["type"] == "file" and blob["encoding"] == "base64"
-            and base64.b64decode(blob["content"]) == f"Local synthetic stack pilot, layer {index+1}\n".encode(),
+            and base64.b64decode(blob["content"]) == MARKER_TEXT.format(index + 1).encode(),
             "unexpected marker contents")
     cmp = api(PREFIX + f"/compare/{parent}...{head}")
     require(cmp["merge_base_commit"]["sha"] == parent and cmp["ahead_by"] == 1
@@ -95,21 +102,24 @@ def verify_layer(api, number, head, parent, index):
 
 
 def validate_stack(api, approval, base, now):
-    require(valid_sha(base) and approval["repository"] == REPO and approval["stack"] == 11
+    require(type(STACK) is int and type(PRS) is list and len(PRS) == 2, "fixture identities not pinned")
+    require(valid_sha(base) and approval["repository"] == REPO
+            and approval["repository_id"] == REPO_ID and approval["stack"] == STACK
             and approval["base"] == base and approval["ruleset"] == 29167956
             and approval["bypass_actors"] == [], "approval scope mismatch")
     observed = datetime.fromisoformat(approval["observed_at"].replace("Z", "+00:00"))
     require(observed.tzinfo is not None and 0 <= (now - observed).total_seconds() <= 600,
             "stale or future attestation")
     layers = [(x["pr"], x["head"]) for x in approval["layers"]]
-    require([n for n, _ in layers] == [9, 10] and all(valid_sha(h) for _, h in layers)
+    require([n for n, _ in layers] == PRS and all(valid_sha(h) for _, h in layers)
             and len({base, *(h for _,h in layers)}) == 3, "unexpected approved layers")
-    require(api(PREFIX)["visibility"] == "public", "not the public sandbox")
+    repo = api(PREFIX)
+    require(repo["visibility"] == "public" and repo["id"] == REPO_ID, "not the public sandbox")
     require(api(PREFIX + "/git/ref/heads/main")["object"]["sha"] == base, "trunk drift")
     verify_rules(api, approval)
-    stack = api(PREFIX + "/stacks/11")
+    stack = api(PREFIX + f"/stacks/{STACK}")
     members = stack["pull_requests"]
-    require(stack["number"] == 11 and stack["open"] and stack["base"]["ref"] == "main"
+    require(stack["number"] == STACK and stack["open"] and stack["base"]["ref"] == "main"
             and [(p["number"], p["head"]["sha"]) for p in members] == layers
             and all(p["state"] == "open" and not p["draft"] and not p["merged_at"] for p in members),
             "native stack membership or readiness drift")
@@ -185,6 +195,7 @@ def merge_stack(layers, base):
 def main():
     base = os.environ["GITHUB_SHA"]
     require(os.environ["GITHUB_REPOSITORY"] == REPO and os.environ["GITHUB_REF"] == "refs/heads/main"
+            and os.environ["GITHUB_REPOSITORY_ID"] == str(REPO_ID)
             and os.environ["GITHUB_ACTOR"] == os.environ["GITHUB_TRIGGERING_ACTOR"] == "kofiarhin",
             "untrusted workflow identity")
     mode = sys.argv[1:]
