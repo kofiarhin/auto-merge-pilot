@@ -30,7 +30,9 @@ def valid_sha(value):
 def verify_rules(api, approval):
     r = api(PREFIX + "/rulesets/29167956")
     require(r["enforcement"] == "active" and r["updated_at"] == approval["ruleset_updated_at"]
-            and r["bypass_actors"] == [], "ruleset drift or bypass")
+            # GitHub hides this field from the workflow token. When hidden, the fresh
+            # dispatch attestation and unchanged ruleset revision are the only evidence.
+            and ("bypass_actors" not in r or r["bypass_actors"] == []), "ruleset drift or bypass")
     rules = {x["type"]: x for x in api(PREFIX + "/rules/branches/main")}
     require({"deletion", "non_fast_forward", "pull_request", "required_status_checks"}
             <= rules.keys(), "effective rule missing")

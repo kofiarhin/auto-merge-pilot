@@ -106,6 +106,52 @@ class StackGateTests(unittest.TestCase):
                 self.validate(change)
 
 
+class HiddenBypassFieldTests(unittest.TestCase):
+    """The workflow token is not shown bypass_actors; the dispatch attestation carries it."""
+    RULESET = PREFIX + "/rulesets/29167956"
+    EFFECTIVE = PREFIX + "/rules/branches/main"
+
+    def validate(self, change=lambda d, a: None):
+        data, approval = fixture()
+        del data[self.RULESET]["bypass_actors"]
+        change(data, approval)
+        return validate_stack(lambda p: data[p], approval, BASE, NOW)
+
+    def test_omitted_field_with_exact_attestation(self):
+        self.assertEqual(self.validate(), [(9, LOWER), (10, UPPER)])
+
+    def test_omitted_field_keeps_every_guard(self):
+        scope, fresh, ruleset = "approval scope", "stale or future", "ruleset drift or bypass"
+        changes = {
+            "no attested bypass": (KeyError, "bypass_actors", lambda d,a: a.pop("bypass_actors")),
+            "nonempty attested bypass": (ValueError, scope, lambda d,a: a.update(bypass_actors=[{"actor_id":1}])),
+            "null attested bypass": (ValueError, scope, lambda d,a: a.update(bypass_actors=None)),
+            "malformed attested bypass": (ValueError, scope, lambda d,a: a.update(bypass_actors="[]")),
+            "other repo": (ValueError, scope, lambda d,a: a.update(repository="other/repo")),
+            "other stack": (ValueError, scope, lambda d,a: a.update(stack=12)),
+            "other ruleset": (ValueError, scope, lambda d,a: a.update(ruleset=1)),
+            "other base": (ValueError, scope, lambda d,a: a.update(base="d"*40)),
+            "other attested head": (ValueError, "native stack", lambda d,a: a["layers"][0].update(head="d"*40)),
+            "no observed time": (KeyError, "observed_at", lambda d,a: a.pop("observed_at")),
+            "stale": (ValueError, fresh, lambda d,a: a.update(observed_at="2026-12-30T22:49:59+00:00")),
+            "future": (ValueError, fresh, lambda d,a: a.update(observed_at="2026-12-30T23:00:01+00:00")),
+            "naive time": (ValueError, fresh, lambda d,a: a.update(observed_at="2026-12-30T23:00:00")),
+            "malformed time": (ValueError, "isoformat", lambda d,a: a.update(observed_at="now")),
+            "no revision": (KeyError, "ruleset_updated_at", lambda d,a: a.pop("ruleset_updated_at")),
+            "changed revision": (ValueError, ruleset, lambda d,a: d[self.RULESET].update(updated_at="2026-12-31T00:00:00+00:00")),
+            "inactive ruleset": (ValueError, ruleset, lambda d,a: d[self.RULESET].update(enforcement="disabled")),
+            "effective rule missing": (ValueError, "effective rule", lambda d,a: d[self.EFFECTIVE].pop(0)),
+        }
+        for name, (error, message, change) in changes.items():
+            with self.subTest(name=name), self.assertRaisesRegex(error, message):
+                self.validate(change)
+
+    def test_visible_field_must_be_empty_list(self):
+        for value in ([{"actor_id": 1}], None, {}, "", "[]", 0, False):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "ruleset drift or bypass"):
+                self.validate(lambda d,a: d[self.RULESET].update(bypass_actors=value))
+
+
 class AsyncMergeTests(unittest.TestCase):
     def test_wrong_pending_scope_never_polls(self):
         from unittest.mock import patch
