@@ -15,10 +15,10 @@ NAMES = {"Verify synthetic fixture", "Sandbox lint", "Sandbox coverage",
          "Sandbox Docker build and smoke", "Verify engineering rules",
          "Verify advisory review"}
 REPO_ID = 1490846727
-# One-shot fixture for the second pilot run. GitHub assigns the numbers at publication;
-# they are pinned here by a reviewed change, and while unset every dispatch is refused.
-STACK = None
-PRS = None
+# One-shot fixture for the second pilot run, pinned to the numbers GitHub assigned at
+# publication. Unset or different numbers refuse every dispatch.
+STACK = 18
+PRS = [16, 17]
 BRANCHES = ["stack-pilot-run2/base", "stack-pilot-run2/followup"]
 MARKER_FILE = "stack-pilot-run2-layer{}.txt"
 MARKER_TEXT = "Local synthetic stack pilot run 2, layer {}\n"

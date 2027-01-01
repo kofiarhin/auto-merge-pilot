@@ -14,7 +14,8 @@ PREFIX = "repos/" + REPO
 HEADS = [LOWER, UPPER]
 BRANCHES = ["stack-pilot-run2/base", "stack-pilot-run2/followup"]
 REPO_ID = 1490846727
-# Synthetic pins for these tests; the shipped module is unpinned until a stack exists.
+SHIPPED = (trusted_stack.STACK, trusted_stack.PRS)
+# Synthetic pins for the scenarios below; ShippedPinTests covers the shipped values.
 PINS = patch.multiple(trusted_stack, STACK=11, PRS=[9, 10], create=True)
 
 
@@ -287,6 +288,31 @@ class FreshFixtureScopeTests(unittest.TestCase):
         for name, (error, message, change) in changes.items():
             with self.subTest(name=name), self.assertRaisesRegex(error, message):
                 self.validate(change)
+
+
+class ShippedPinTests(unittest.TestCase):
+    def published(self):
+        """The synthetic fixture renumbered to the published stack 18, PRs 16 and 17."""
+        data, approval = fixture()
+        for old, new in ((9, 16), (10, 17)):
+            for suffix in ("", "/files?per_page=100"):
+                data[PREFIX + f"/pulls/{new}{suffix}"] = data.pop(PREFIX + f"/pulls/{old}{suffix}")
+            data[PREFIX + f"/pulls/{new}"]["number"] = new
+        stack = data[PREFIX + "/stacks/18"] = data.pop(PREFIX + "/stacks/11")
+        stack["number"] = approval["stack"] = 18
+        for member, layer, number in zip(stack["pull_requests"], approval["layers"], (16, 17)):
+            member["number"] = layer["pr"] = number
+        return data, approval
+
+    def test_shipped_pins_accept_only_the_published_stack(self):
+        self.assertEqual(SHIPPED, (18, [16, 17]))
+        with patch.multiple(trusted_stack, STACK=SHIPPED[0], PRS=SHIPPED[1]):
+            data, approval = self.published()
+            self.assertEqual(validate_stack(lambda p: data[p], approval, BASE, NOW),
+                             [(16, LOWER), (17, UPPER)])
+            old_data, old_approval = fixture()
+            with self.assertRaisesRegex(ValueError, "approval scope"):
+                validate_stack(lambda p: old_data[p], old_approval, BASE, NOW)
 
 
 class DispatchIdentityTests(unittest.TestCase):
