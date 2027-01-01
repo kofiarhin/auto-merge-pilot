@@ -16,6 +16,9 @@ NAMES = {"Verify synthetic fixture", "Sandbox lint", "Sandbox coverage",
          "Verify advisory review"}
 BRANCHES = ["compass-stack-pilot/base", "compass-stack-pilot/followup"]
 SHA = re.compile(r"[0-9a-f]{40}")
+API_VERSION = "2026-03-10"
+# 2026-03-10 omits merge_commit_sha from pull requests; used only to read merge results.
+RECEIPT_VERSION = "2022-11-28"
 
 
 def require(condition, message):
@@ -118,9 +121,39 @@ def validate_stack(api, approval, base, now):
 
 
 
-def api(path):
+def api(path, version=API_VERSION):
     return json.loads(subprocess.check_output(
-        ["gh", "api", "-H", "X-GitHub-Api-Version: 2026-03-10", path], text=True, timeout=30))
+        ["gh", "api", "-H", "X-GitHub-Api-Version: " + version, path], text=True, timeout=30))
+
+
+def verify_merged(api, layers, base):
+    """Read-only proof of the merged history. Never merges; returns the verified main SHA."""
+    parent = base
+    seen = {base}
+    for index, (number, head) in enumerate(layers):
+        path = PREFIX + f"/pulls/{number}"
+        current, receipt = api(path), api(path, RECEIPT_VERSION)
+        for p in (current, receipt):
+            require(p["number"] == number and p["state"] == "closed" and p["merged"] is True
+                    and (p["merged_by"] or {}).get("login") == "github-actions[bot]"
+                    and p["head"]["sha"] == head and p["head"]["ref"] == BRANCHES[index]
+                    and p["head"]["repo"]["full_name"] == p["base"]["repo"]["full_name"] == REPO,
+                    "merged PR mismatch")
+        sha = receipt.get("merge_commit_sha")
+        require(valid_sha(sha) and sha not in seen
+                and current.get("merge_commit_sha", sha) == sha,
+                "missing, invalid or conflicting merge commit receipt")
+        commit = api(PREFIX + "/git/commits/" + sha)
+        require(commit["sha"] == sha and [x["sha"] for x in commit["parents"]] == [parent],
+                "unexpected squash history")
+        seen.add(sha)
+        parent = sha
+    expected_tree = api(PREFIX + "/git/commits/" + layers[-1][1])["tree"]["sha"]
+    require(valid_sha(expected_tree)
+            and api(PREFIX + "/git/commits/" + parent)["tree"]["sha"] == expected_tree
+            and api(PREFIX + "/git/ref/heads/main")["object"]["sha"] == parent,
+            "combined tree or main drift")
+    return parent
 
 
 def merge_stack(layers, base):
@@ -146,18 +179,7 @@ def merge_stack(layers, base):
                 break
             require(pending_token() == token, "async request identity drift")
     require(result["status"] == "merged", "merge not verified; reconcile before retry")
-    parent = base
-    for n, _ in layers:
-        p = api(PREFIX + f"/pulls/{n}")
-        require(p["merged"] and p["merged_by"]["login"] == "github-actions[bot]", "unexpected merge identity")
-        commit = api(PREFIX + "/git/commits/" + p["merge_commit_sha"])
-        require([x["sha"] for x in commit["parents"]] == [parent], "unexpected squash history")
-        parent = p["merge_commit_sha"]
-    expected_tree = api(PREFIX + "/git/commits/" + head)["tree"]["sha"]
-    require(api(PREFIX + "/git/commits/" + parent)["tree"]["sha"] == expected_tree
-            and api(PREFIX + "/git/ref/heads/main")["object"]["sha"] == parent,
-            "combined tree or main drift")
-    print("Verified atomic sandbox stack merge:", parent)
+    print("Verified atomic sandbox stack merge:", verify_merged(api, layers, base))
 
 
 def main():
