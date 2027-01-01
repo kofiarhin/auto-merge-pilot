@@ -152,6 +152,95 @@ class HiddenBypassFieldTests(unittest.TestCase):
                 self.validate(lambda d,a: d[self.RULESET].update(bypass_actors=value))
 
 
+M1, M2, TREE = "d"*40, "e"*40, "f"*40
+CURRENT, RECEIPT = "2026-03-10", "2022-11-28"
+
+
+def merged_fixture():
+    """Reads after a stack merge. Current-version PRs carry no merge_commit_sha."""
+    data = {}
+    for i, (number, head, merge) in enumerate(zip([9, 10], HEADS, [M1, M2])):
+        p = {"number": number, "state": "closed", "merged": True,
+             "merged_by": {"login": "github-actions[bot]"},
+             "head": {"sha": head, "ref": BRANCHES[i], "repo": {"full_name": REPO}},
+             "base": {"ref": ["main", BRANCHES[0]][i], "repo": {"full_name": REPO}}}
+        path = PREFIX + "/pulls/" + str(number)
+        data[(path, CURRENT)] = p
+        data[(path, RECEIPT)] = dict(copy.deepcopy(p), merge_commit_sha=merge)
+        data[(PREFIX + "/git/commits/" + merge, CURRENT)] = {
+            "sha": merge, "parents": [{"sha": [BASE, M1][i]}], "tree": {"sha": TREE}}
+    data[(PREFIX + "/git/commits/" + UPPER, CURRENT)] = {"tree": {"sha": TREE}}
+    data[(PREFIX + "/git/ref/heads/main", CURRENT)] = {"object": {"sha": M2}}
+    return data
+
+
+class PostMergeVerificationTests(unittest.TestCase):
+    PR9, PR10 = PREFIX + "/pulls/9", PREFIX + "/pulls/10"
+
+    def verify(self, change=lambda d: None):
+        from trusted_stack import verify_merged
+        data = merged_fixture()
+        change(data)
+        return verify_merged(lambda p, v=CURRENT: data[(p, v)], [(9, LOWER), (10, UPPER)], BASE)
+
+    def test_receipt_when_current_version_omits_merge_sha(self):
+        self.assertEqual(self.verify(), M2)
+
+    def test_reject_bad_receipt(self):
+        def both(path, change):
+            return lambda d: [change(d[(path, v)]) for v in (CURRENT, RECEIPT)]
+        def receipt(path, **values):
+            return lambda d: d[(path, RECEIPT)].update(values)
+        def commit(merge, **values):
+            return lambda d: d[(PREFIX+"/git/commits/"+merge, CURRENT)].update(values)
+        pr, sha = "merged PR mismatch", "merge commit receipt"
+        changes = {
+            "no fallback sha": (sha, lambda d: d[(self.PR9, RECEIPT)].pop("merge_commit_sha")),
+            "null sha": (sha, receipt(self.PR9, merge_commit_sha=None)),
+            "short sha": (sha, receipt(self.PR9, merge_commit_sha="d"*7)),
+            "reused sha": (sha, receipt(self.PR10, merge_commit_sha=M1)),
+            "sha is base": (sha, receipt(self.PR9, merge_commit_sha=BASE)),
+            "versions disagree on sha": (sha, lambda d: d[(self.PR9, CURRENT)].update(merge_commit_sha=M2)),
+            "versions disagree on merged": (pr, receipt(self.PR10, merged=False)),
+            "not merged": (pr, both(self.PR10, lambda p: p.update(merged=False))),
+            "open": (pr, both(self.PR9, lambda p: p.update(state="open"))),
+            "wrong identity": (pr, both(self.PR9, lambda p: p.update(merged_by={"login":"kofiarhin"}))),
+            "no identity": (pr, both(self.PR9, lambda p: p.update(merged_by=None))),
+            "wrong PR": (pr, both(self.PR9, lambda p: p.update(number=89))),
+            "wrong head": (pr, both(self.PR10, lambda p: p["head"].update(sha="a"*40))),
+            "wrong branch": (pr, both(self.PR10, lambda p: p["head"].update(ref="other"))),
+            "fork": (pr, both(self.PR10, lambda p: p["head"].update(repo={"full_name":"other/fork"}))),
+            "other commit": ("squash history", commit(M1, sha="a"*40)),
+            "wrong parent": ("squash history", commit(M2, parents=[{"sha":BASE}])),
+            "merge commit": ("squash history", commit(M2, parents=[{"sha":M1},{"sha":UPPER}])),
+            "wrong tree": ("tree or main", commit(M2, tree={"sha":"a"*40})),
+            "missing trees": ("tree or main", lambda d: [d[(PREFIX+"/git/commits/"+s, CURRENT)].update(tree={"sha":None}) for s in (UPPER, M2)]),
+            "main moved": ("tree or main", lambda d: d[(PREFIX+"/git/ref/heads/main", CURRENT)]["object"].update(sha="a"*40)),
+        }
+        for name, (message, change) in changes.items():
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, message):
+                self.verify(change)
+
+    def test_unavailable_receipt_fails(self):
+        with self.assertRaises(KeyError):
+            self.verify(lambda d: d.pop((self.PR9, RECEIPT)))
+
+    def test_verification_only_reads_with_explicit_versions(self):
+        from unittest.mock import patch
+        from trusted_stack import api, verify_merged
+        import json
+        data = merged_fixture()
+        calls = []
+        def run(args, **kwargs):
+            calls.append(args)
+            self.assertEqual(args[:3], ["gh", "api", "-H"])
+            self.assertEqual(len(args), 5)  # a bare GET: no method or fields
+            return json.dumps(data[(args[4], args[3].split(": ")[1])])
+        with patch("trusted_stack.subprocess.check_output", side_effect=run):
+            verify_merged(api, [(9, LOWER), (10, UPPER)], BASE)
+        self.assertEqual([c[4] for c in calls if RECEIPT in c[3]], [self.PR9, self.PR10])
+
+
 class AsyncMergeTests(unittest.TestCase):
     def test_wrong_pending_scope_never_polls(self):
         from unittest.mock import patch
@@ -173,25 +262,20 @@ class AsyncMergeTests(unittest.TestCase):
         from unittest.mock import patch
         from trusted_stack import merge_stack
         import json
-        m1, m2, tree = "d"*40, "e"*40, "f"*40
         pending = {"status":"pending", "details": {
             "uuid":"630b9d5e-3f2a-4f7e-8b0c-2d5f9a8c1e42",
             "expected_head_sha": UPPER, "merge_method":"squash",
             "merge_action":"direct_merge", "bypass_rules":False}}
-        replies = [
-            {"status":"merged"},
-            {"merged":True, "merged_by":{"login":"github-actions[bot]"}, "merge_commit_sha":m1},
-            {"parents":[{"sha":BASE}]},
-            {"merged":True, "merged_by":{"login":"github-actions[bot]"}, "merge_commit_sha":m2},
-            {"parents":[{"sha":m1}]},
-            {"tree":{"sha":tree}}, {"tree":{"sha":tree}}, {"object":{"sha":m2}},
-        ]
+        data = merged_fixture()
+        def read(path, version="2026-03-10"):
+            return {"status":"merged"} if "merge-async" in path else data[(path, version)]
         with patch("trusted_stack.subprocess.check_output", return_value=json.dumps(pending)) as submit, \
-             patch("trusted_stack.api", side_effect=replies), patch("trusted_stack.time.sleep"):
+             patch("trusted_stack.api", side_effect=read), patch("trusted_stack.time.sleep"):
             merge_stack([(9, LOWER), (10, UPPER)], BASE)
             submit.assert_called_once()
             args = submit.call_args.args[0]
             self.assertIn("repos/"+REPO+"/pulls/10/merge-async", args)
+            self.assertIn("X-GitHub-Api-Version: 2026-03-10", args)
             self.assertIn("sha="+UPPER, args)
             self.assertIn("merge_method=squash", args)
 
