@@ -2,7 +2,9 @@
 import copy
 import unittest
 from datetime import datetime, timezone
+from unittest.mock import patch
 
+import trusted_stack
 from trusted_stack import validate_stack, NAMES, REPO
 
 BASE, LOWER, UPPER = "a" * 40, "b" * 40, "c" * 40
@@ -10,11 +12,22 @@ NOW = datetime(2026, 12, 30, 23, 0, tzinfo=timezone.utc)
 RULE_UPDATED = "2026-12-10T05:48:22.711+00:00"
 PREFIX = "repos/" + REPO
 HEADS = [LOWER, UPPER]
-BRANCHES = ["compass-stack-pilot/base", "compass-stack-pilot/followup"]
+BRANCHES = ["stack-pilot-run2/base", "stack-pilot-run2/followup"]
+REPO_ID = 1490846727
+# Synthetic pins for these tests; the shipped module is unpinned until a stack exists.
+PINS = patch.multiple(trusted_stack, STACK=11, PRS=[9, 10], create=True)
+
+
+def setUpModule():
+    PINS.start()
+
+
+def tearDownModule():
+    PINS.stop()
 
 
 def fixture():
-    approval = {"repository": REPO, "stack": 11, "base": BASE,
+    approval = {"repository": REPO, "repository_id": REPO_ID, "stack": 11, "base": BASE,
                 "layers": [{"pr": n, "head": h} for n, h in zip([9, 10], HEADS)],
                 "ruleset": 29167956, "bypass_actors": [],
                 "ruleset_updated_at": RULE_UPDATED,
@@ -25,7 +38,7 @@ def fixture():
     pr_rule = {"type": "pull_request", "parameters": {
         "allowed_merge_methods": ["squash"], "required_review_thread_resolution": True}}
     rules = [{"type": "deletion"}, {"type": "non_fast_forward"}, pr_rule, checks_rule]
-    data = {PREFIX: {"visibility": "public"},
+    data = {PREFIX: {"visibility": "public", "id": REPO_ID},
             PREFIX + "/git/ref/heads/main": {"object": {"sha": BASE}},
             PREFIX + "/rules/branches/main": rules,
             PREFIX + "/rulesets/29167956": {
@@ -44,13 +57,13 @@ def fixture():
         data[PREFIX + "/stacks/11"]["pull_requests"].append(copy.deepcopy(p))
         key = PREFIX + "/pulls/" + str(number)
         data[key] = p
-        filename = f"compass-stack-pilot-layer{i+1}.txt"
+        filename = f"stack-pilot-run2-layer{i+1}.txt"
         data[key + "/files?per_page=100"] = [
             {"filename": filename, "status": "added", "additions": 1, "deletions": 0}]
         import base64
         data[PREFIX + f"/contents/{filename}?ref={head}"] = {
             "type": "file", "encoding": "base64",
-            "content": base64.b64encode(f"Local synthetic stack pilot, layer {i+1}\n".encode()).decode()}
+            "content": base64.b64encode(f"Local synthetic stack pilot run 2, layer {i+1}\n".encode()).decode()}
         data[PREFIX + f"/compare/{parent}...{head}"] = {
             "merge_base_commit": {"sha": parent}, "ahead_by": 1, "behind_by": 0}
         rows = []
@@ -90,7 +103,7 @@ class StackGateTests(unittest.TestCase):
             "not mergeable": lambda d,a: d[PREFIX+"/pulls/9"].update(mergeable=False),
             "unexpected file": lambda d,a: d[PREFIX+"/pulls/9/files?per_page=100"][0].update(filename="README.md"),
             "changed scope": lambda d,a: d[PREFIX+"/pulls/9"].update(changed_files=2),
-            "wrong content": lambda d,a: d[PREFIX+f"/contents/compass-stack-pilot-layer1.txt?ref={LOWER}"].update(content="YQ=="),
+            "wrong content": lambda d,a: d[PREFIX+f"/contents/stack-pilot-run2-layer1.txt?ref={LOWER}"].update(content="YQ=="),
             "bad membership": lambda d,a: d[PREFIX+"/stacks/11"]["pull_requests"].reverse(),
             "extra layer": lambda d,a: d[PREFIX+"/stacks/11"]["pull_requests"].append({"number":12}),
             "failed CI duplicate": lambda d,a: d[PREFIX+f"/commits/{UPPER}/check-runs?per_page=100&filter=latest"]["check_runs"][-1].update(conclusion="failure"),
@@ -239,6 +252,57 @@ class PostMergeVerificationTests(unittest.TestCase):
         with patch("trusted_stack.subprocess.check_output", side_effect=run):
             verify_merged(api, [(9, LOWER), (10, UPPER)], BASE)
         self.assertEqual([c[4] for c in calls if RECEIPT in c[3]], [self.PR9, self.PR10])
+
+
+class FreshFixtureScopeTests(unittest.TestCase):
+    def validate(self, change=lambda d, a: None):
+        data, approval = fixture()
+        change(data, approval)
+        return validate_stack(lambda p: data[p], approval, BASE, NOW)
+
+    def test_unpinned_identities_refuse_every_attestation(self):
+        for stack, prs in ((None, None), (None, [9, 10]), (11, None)):
+            with self.subTest(stack=stack, prs=prs), patch.multiple(trusted_stack, STACK=stack, PRS=prs), \
+                 self.assertRaisesRegex(ValueError, "not pinned"):
+                self.validate(lambda d,a: a.update(stack=stack))
+
+    def test_pinned_numbers_are_the_only_ones_accepted(self):
+        with patch.multiple(trusted_stack, STACK=18, PRS=[16, 17]), \
+             self.assertRaisesRegex(ValueError, "approval scope"):
+            self.validate()
+        with patch.multiple(trusted_stack, PRS=[16, 17]), \
+             self.assertRaisesRegex(ValueError, "approved layers"):
+            self.validate()
+
+    def test_reject_consumed_or_foreign_scope(self):
+        pr = PREFIX + "/pulls/9"
+        changes = {
+            "no repository id": (KeyError, "repository_id", lambda d,a: a.pop("repository_id")),
+            "attested other repository id": (ValueError, "approval scope", lambda d,a: a.update(repository_id=1)),
+            "live other repository id": (ValueError, "public sandbox", lambda d,a: d[PREFIX].update(id=1)),
+            "consumed branch": (ValueError, "lineage", lambda d,a: d[pr]["head"].update(ref="compass-stack-pilot/base")),
+            "consumed marker": (ValueError, "file change", lambda d,a: d[pr+"/files?per_page=100"][0].update(filename="compass-stack-pilot-layer1.txt")),
+            "marker already on base": (ValueError, "file change", lambda d,a: d[pr+"/files?per_page=100"][0].update(status="modified")),
+        }
+        for name, (error, message, change) in changes.items():
+            with self.subTest(name=name), self.assertRaisesRegex(error, message):
+                self.validate(change)
+
+
+class DispatchIdentityTests(unittest.TestCase):
+    ENV = {"GITHUB_SHA": BASE, "GITHUB_REPOSITORY": REPO, "GITHUB_REPOSITORY_ID": str(REPO_ID),
+           "GITHUB_REF": "refs/heads/main", "GITHUB_ACTOR": "kofiarhin",
+           "GITHUB_TRIGGERING_ACTOR": "kofiarhin", "GITHUB_JOB": "review",
+           "PILOT_STACK_ATTESTATION": "{}"}
+
+    def test_wrong_identity_stops_before_any_read(self):
+        for key in ("GITHUB_REPOSITORY_ID", "GITHUB_ACTOR", "GITHUB_TRIGGERING_ACTOR",
+                    "GITHUB_REPOSITORY", "GITHUB_REF"):
+            with self.subTest(key=key), patch.dict("os.environ", dict(self.ENV, **{key: "1"}), clear=True), \
+                 patch("sys.argv", ["x", "review"]), patch("trusted_stack.validate_stack") as validate, \
+                 self.assertRaisesRegex(ValueError, "workflow identity"):
+                trusted_stack.main()
+            validate.assert_not_called()
 
 
 class AsyncMergeTests(unittest.TestCase):
